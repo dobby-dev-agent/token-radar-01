@@ -28,19 +28,25 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
+  // The maturity steps mirror lib/model.ts: a step for each era of operating history, not a slope.
+  var MATURITY_STEPS = [[1095, 1.0], [730, 0.93], [365, 0.85], [0, 0.75]];
+  function maturityOf(ageDays, model) {
+    var age = ageDays === null || ageDays === undefined ? model.unknown_age_days : Math.max(0, ageDays);
+    for (var i = 0; i < MATURITY_STEPS.length; i++) if (age >= MATURITY_STEPS[i][0]) return MATURITY_STEPS[i][1];
+    return 0.75;
+  }
   function impliedOf(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * model.growth_weight;
-    var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * row.peer_multiple * growthMult * maturity));
+    return Math.max(1, Math.round(row.tvl_usd * row.peer_multiple * growthMult * maturityOf(row.age_days, model)));
   }
   function fmtMult(n) { return (Math.round(n * 1000) / 1000) + 'x'; }
   function basisText(row) {
-    return row.peer_basis === 'category'
-      ? 'median of ' + row.peer_count + ' live ' + (row.category || 'Other') + ' peers'
-      : 'global median of ' + row.peer_count + ' live peers (too few live ' + (row.category || 'Other') + ' peers to trust its own)';
+    if (row.peer_basis === 'category') return 'median of ' + row.peer_count + ' live ' + (row.category || 'Other') + ' peers';
+    if (row.peer_basis === 'shrunk') return 'median of ' + row.peer_count + ' live ' + (row.category || 'Other') + ' peers, shrunk toward the global median of ' + DATA.global_peer_count + ' peers because the category evidence is thin';
+    return 'global median of ' + row.peer_count + ' live peers (no live ' + (row.category || 'Other') + ' peers on record)';
   }
+  function confChip(row) { return el('span', { class: 'conf conf-' + row.confidence, text: row.confidence + ' confidence' }); }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -238,13 +244,17 @@
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', null, el('div', { class: 'name' },
           el('b', { class: 'num', text: fmtMult(r.peer_multiple) }),
-          el('span', { class: 'sub', text: r.peer_basis === 'category' ? r.peer_count + ' peers' : 'global' })
+          el('span', { class: 'sub', text: r.peer_basis === 'category' ? r.peer_count + ' peers' : r.peer_basis === 'shrunk' ? r.peer_count + ' peers, shrunk' : 'global' })
         )),
         el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', null, el('div', { class: 'implied' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-          el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
+        el('td', null, el('div', { class: 'name' },
+          el('div', { class: 'implied' },
+            el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
+            el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) }),
+            confChip(r)
+          ),
+          el('span', { class: 'range', text: fmtUsd(r.implied_low_usd) + ' - ' + fmtUsd(r.implied_high_usd) })
         )),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
@@ -301,16 +311,16 @@
         el('td', { text: info.category }),
         el('td', { class: 'num', text: fmtMult(info.multiple) }),
         el('td', { class: 'num', text: String(info.peer_count) }),
-        el('td', { text: info.basis === 'category' ? 'category median' : 'global median (too few live peers)' })
+        el('td', { text: info.basis === 'category' ? 'category median' : info.basis === 'shrunk' ? 'category median, shrunk to global' : 'global median (no live peers)' })
       ));
     });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is priced by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The base multiple is not a constant: it is what the market already pays, per dollar of TVL, for live tokens in the same category.' }),
       el('div', { class: 'formula' },
-        'multiple(category) = median(mcap / TVL of its live peers), clamped to [' + m.multiple_min + ', ' + m.multiple_max + ']; a category with fewer than ' + m.min_peers + ' live peers uses the global median ' + fmtMult(DATA.global_multiple) + ' of ' + DATA.global_peer_count + ' peers. implied = round( tvl_usd x multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )'
+        'multiple(category) = median(mcap / TVL of its live peers) when the category has ' + m.full_peers + '+ peers; with fewer, the category median is blended geometrically toward the global median ' + fmtMult(DATA.global_multiple) + ' with weight n/(n+' + m.shrink_k + ') — multiples are ratios, so the blend is in log space and an extreme figure from one or two peers is pulled in hardest — and with none the global median of ' + DATA.global_peer_count + ' peers is used; clamped to [' + m.multiple_min + ', ' + m.multiple_max + ']. implied = round( tvl_usd x multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x maturity(age) ), maturity a step: <1y 0.75, 1-2y 0.85, 2-3y 0.93, 3y+ 1.00. The range under each value is the same formula at the peer spread P25 and P75.'
       ),
-      el('p', { class: 'sub', text: 'A peer is a protocol in the snapshot whose token already trades (market cap and TVL both on record). Exchange (CEX) protocols are never peers: an exchange token is not priced on protocol TVL. The median, not the mean, so one rich outlier cannot lift a whole category. TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days.' }),
+      el('p', { class: 'sub', text: 'A peer is a protocol in the snapshot whose token already trades (market cap and TVL both on record). Exchange (CEX) protocols are never peers: an exchange token is not priced on protocol TVL, which is a statement about economic structure, not about the number it produces. The median, not the mean, so one rich outlier cannot lift a whole category. Shrinkage is the honest answer to a thin category: two peers do not make a market, so their median is pulled toward the market-wide one in proportion to how little evidence there is, and the row says so. Confidence follows the same evidence: high at 8+ peers behind a category median, medium at 3+, low below that. TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed; an unlisted age is priced as one to two years.' }),
       el('div', { class: 'table-wrap' },
         el('table', null,
           el('caption', { class: 'sub', text: 'The multiple behind every category on this board. Open any protocol to see the peers themselves.' }),
@@ -354,15 +364,19 @@
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) })),
+        el('div', null, el('span', { text: 'Evidence range (peer P25-P75)' }), el('b', { class: 'num', text: fmtUsd(row.implied_low_usd) + ' - ' + fmtUsd(row.implied_high_usd) })),
+        el('div', null, el('span', { text: 'Confidence' }), el('b', { text: row.confidence }))
       ),
       el('p', { class: 'sub', text: row.peer_basis === 'category'
-        ? 'The multiple is the ' + basisText(row) + ': the market prices a live ' + (row.category || 'Other') + ' token at ' + fmtMult(row.peer_multiple) + ' per dollar of TVL at the median, so a launch of this protocol is priced the same way until its own market says otherwise.'
-        : 'The multiple is the ' + basisText(row) + '. Until this category has live peers of its own, a launch here is priced at the market-wide median: ' + fmtMult(row.peer_multiple) + ' per dollar of TVL.' }),
+        ? 'The multiple is the ' + basisText(row) + ': the market prices a live ' + (row.category || 'Other') + ' token at ' + fmtMult(row.peer_multiple) + ' per dollar of TVL at the median, so a launch of this protocol is priced the same way until its own market says otherwise. The range is what the same formula gives at the peers\u2019 25th and 75th percentile multiples: the spread of the evidence, not a second guess.'
+        : row.peer_basis === 'shrunk'
+          ? 'The multiple is the ' + basisText(row) + '. A handful of peers cannot carry a category on their own, so their median is blended with the market-wide one; the thinner the evidence, the closer this row sits to the global median, and the wider its range should be read.'
+          : 'The multiple is the ' + basisText(row) + '. Until this category has live peers of its own, a launch here is priced at the market-wide median: ' + fmtMult(row.peer_multiple) + ' per dollar of TVL, with the market-wide spread as its range.' }),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     var peers = row.category ? DATA.peers[row.category] : null;
-    if (row.peer_basis === 'category' && peers && peers.length > 0) {
+    if (row.peer_basis !== 'global' && peers && peers.length > 0) {
       var pbody = el('tbody');
       peers.forEach(function (p) {
         pbody.appendChild(el('tr', null,
@@ -374,7 +388,7 @@
       });
       dialog.appendChild(el('section', { class: 'detail-section' },
         el('h3', { text: 'The peers behind the multiple' }),
-        el('p', { class: 'sub', text: 'The largest live ' + row.category + ' protocols by market cap, of ' + row.peer_count + ' in the snapshot. The multiple above is the median of all ' + row.peer_count + ' ratios, not of this shortlist alone.' }),
+        el('p', { class: 'sub', text: 'The largest live ' + row.category + ' protocols by market cap, of ' + row.peer_count + ' in the snapshot. ' + (row.peer_basis === 'shrunk' ? 'Their median is blended with the global median (see above), not used raw.' : 'The multiple above is the median of all ' + row.peer_count + ' ratios, not of this shortlist alone.') }),
         el('div', { class: 'table-wrap' },
           el('table', null,
             el('thead', null, el('tr', null,
