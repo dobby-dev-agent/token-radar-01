@@ -1,27 +1,37 @@
 // The token radar's model: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds
-// pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol is
-// pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol); the
-// snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
-// the ranked board.
+// pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol
+// is pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol);
+// the snapshot's live-token protocols are kept apart and shown as the market's own values, never
+// mixed into the ranked board.
 //
-// Implied value (model radar-2) follows only from the snapshot's own figures. The base is not a flat
-// constant: it is the multiple the market already pays for the same kind of protocol.
+// Implied value (model radar-3) follows only from the snapshot's own figures. The base is not a
+// flat constant: it is the multiple the market already pays for the same kind of protocol, shrunk
+// toward the market-wide median when the category's own evidence is thin.
 //
-//   peers      = the snapshot's live-token protocols in the same category (mcap and TVL both present,
-//                CEX excluded: an exchange token is not a protocol token), each with ratio mcap / TVL
-//   multiple   = the category's median ratio when it has at least MIN_PEERS peers, else the median
-//                ratio across every live protocol; clamped to [MULTIPLE_MIN, MULTIPLE_MAX]
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(tvl_usd x multiple x growthMult x maturity))
+//   peers       = the snapshot's live-token protocols in the same category (mcap and TVL both
+//                 present, CEX excluded: an exchange token is not a protocol token), each with
+//                 ratio mcap / TVL
+//   Mc          = the category's median ratio; Mg = the median ratio across every live protocol
+//   multiple    = Mc when the category has at least FULL_PEERS peers;
+//                 a geometric blend of Mc and Mg weighted n/(n+SHRINK_K) when it has some but
+//                 fewer (multiples are ratios, so the blend is in log space: an extreme figure
+//                 from one or two peers is pulled in far harder than a mild one); Mg when it
+//                 has none; clamped to [MULTIPLE_MIN, MULTIPLE_MAX] either way
+//   range       = the same shrinkage applied to the category's P25 and P75 ratios, so every row
+//                 carries the spread of its own evidence, not a single point dressed as fact
+//   growthMult  = 1 + clamp(change_7d, -50, 50)/100 x 0.4, so one hot or cold week moves a value
+//                 by at most a fifth: a correction, never the story
+//   maturity    = a step, not a slope: under a year 0.75, one to two years 0.85, two to three
+//                 0.93, three or more 1.00; an unknown age is priced as one to two years
+//   implied     = max(1, round(tvl_usd x multiple x growthMult x maturity))
+//   confidence  = high when a category median rests on 8+ peers, medium on 3+, low below that
 //
-// Every figure a row's value rests on (its multiple, its peer count, whether the category or the
-// global median supplied it, and the peers themselves) is written to data.js, so the dashboard shows
-// the working for every number. No protocol name is ever special-cased: the same function scores
-// every row.
+// Every figure a row's value rests on (its multiple, its peer count, how the multiple was
+// supplied, the peers themselves, and the range) is written to data.js, so the dashboard shows
+// the working for every number. No protocol name is ever special-cased: the same function
+// scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -52,32 +62,39 @@ export interface ModelConstants {
   multiple_min: number;
   /** The multiple never goes above this, however rich the category's tokens trade. */
   multiple_max: number;
-  /** A category needs at least this many live peers before its own median is trusted. */
-  min_peers: number;
+  /** A category needs at least this many live peers before its median is used unshrunk. */
+  full_peers: number;
+  /** Shrinkage strength: a category median is blended with the global median as n/(n+k). */
+  shrink_k: number;
+  /** How much of a week's TVL move the value absorbs (the rest is noise until it persists). */
   growth_weight: number;
   growth_floor: number;
   growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
+  /** An unlisted age is priced as this many days: the one-to-two-year maturity step. */
   unknown_age_days: number;
 }
 
 export const MODEL: ModelConstants = {
   multiple_min: 0.05,
   multiple_max: 3,
-  min_peers: 3,
-  growth_weight: 0.5,
-  growth_floor: -60,
-  growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
-  maturity_days: 1095,
-  unknown_age_days: 365,
+  full_peers: 5,
+  shrink_k: 5,
+  growth_weight: 0.4,
+  growth_floor: -50,
+  growth_cap: 50,
+  unknown_age_days: 550,
 };
 
+/** The maturity steps: [at least this many days listed, the multiplier]. Checked in order. */
+export const MATURITY_STEPS: ReadonlyArray<readonly [number, number]> = [
+  [1095, 1.0],
+  [730, 0.93],
+  [365, 0.85],
+  [0, 0.75],
+];
+
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -112,7 +129,7 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   model: {
-    /** The multiple this row's implied value actually used: its category's median, or the global one. */
+    /** The multiple this row's implied value actually used, after any shrinkage. */
     base_multiple: number;
     growth_pct: number;
     growth_multiplier: number;
@@ -121,6 +138,12 @@ export interface BoardRow {
   };
   farm_steps: string[];
 }
+
+/** How a row's multiple was supplied: its own category, a shrunk blend, or the global median. */
+export type MultipleBasis = 'category' | 'shrunk' | 'global';
+
+/** How much evidence stands behind a row's multiple. */
+export type Confidence = 'high' | 'medium' | 'low';
 
 /** The dashboard's compact view of one row, with farm plans generated in the page. */
 export interface RadarRow {
@@ -138,9 +161,13 @@ export interface RadarRow {
   /** The peer multiple this row used, and the evidence behind it. */
   peer_multiple: number;
   peer_count: number;
-  peer_basis: 'category' | 'global';
+  peer_basis: MultipleBasis;
   growth_multiplier: number;
   maturity_multiplier: number;
+  /** The implied value at the peer spread's P25 and P75: the row's own evidence range. */
+  implied_low_usd: number;
+  implied_high_usd: number;
+  confidence: Confidence;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -167,7 +194,7 @@ export interface MultipleInfo {
   category: string;
   multiple: number;
   peer_count: number;
-  basis: 'category' | 'global';
+  basis: MultipleBasis;
 }
 
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
@@ -225,22 +252,45 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** The q-quantile of a non-empty list, linear interpolation between closest ranks. */
+function quantile(values: number[], q: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  if (sorted.length === 1) return sorted[0]!;
+  const at = (sorted.length - 1) * q;
+  const lo = Math.floor(at);
+  const hi = Math.ceil(at);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+}
+
 /** A live protocol that can stand as a valuation peer: it trades, it has TVL, it is not an exchange. */
 function isPeer(p: SnapshotProtocol): boolean {
   return p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX';
 }
 
-/** The multiple one protocol gets, the peers behind it, and which median supplied it. */
+/** The multiple one protocol gets, the peers behind it, and how the median supplied it. */
 export interface Multiple {
   multiple: number;
   peer_count: number;
-  basis: 'category' | 'global';
+  basis: MultipleBasis;
+  /** The multiples at the peer spread's P25 and P75, shrunk the same way as `multiple`. */
+  low_multiple: number;
+  high_multiple: number;
+}
+
+/** Blend a category figure with the global one, geometrically: multiples are ratios, so the
+ *  blend is taken in log space with weight n/(n+k) on the category. An extreme category figure
+ *  drawn from one or two peers is pulled in far harder than a mild one. */
+function shrink(categoryValue: number, globalValue: number, n: number, k: number): number {
+  const w = n / (n + k);
+  return Math.exp(w * Math.log(categoryValue) + (1 - w) * Math.log(globalValue));
 }
 
 /**
- * The peer multiples of a whole snapshot, worked out once: each category's live peers and their
- * median mcap/TVL ratio, and the global median across every peer. A category with fewer than
- * MODEL.min_peers peers falls back to the global median, and its rows say so.
+ * The peer multiples of a whole snapshot, worked out once: each category's live peers, their
+ * median mcap/TVL ratio and their P25/P75 spread, and the same figures across every peer.
+ * A category with at least MODEL.full_peers peers stands on its own median; below that its
+ * median is shrunk toward the global one in proportion to how thin its evidence is, and its
+ * rows say so; with no peers at all it takes the global median outright.
  */
 export function peerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): {
   forCategory: (category: string | null) => Multiple;
@@ -248,6 +298,7 @@ export function peerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL)
   byCategory: Map<string, PeerInfo[]>;
 } {
   const byCategory = new Map<string, PeerInfo[]>();
+  const ratiosByCategory = new Map<string, number[]>();
   const allRatios: number[] = [];
   for (const p of snapshot.protocols) {
     if (!isPeer(p)) continue;
@@ -257,27 +308,70 @@ export function peerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL)
       const list = byCategory.get(p.category) ?? [];
       list.push({ name: p.name, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, ratio: round4(ratio) });
       byCategory.set(p.category, list);
+      const ratios = ratiosByCategory.get(p.category) ?? [];
+      ratios.push(ratio);
+      ratiosByCategory.set(p.category, ratios);
     }
   }
   const clampMultiple = (m: number): number => Math.min(model.multiple_max, Math.max(model.multiple_min, m));
+  const spread = (ratios: number[]): { mid: number; low: number; high: number } => ({
+    mid: ratios.length > 0 ? median(ratios) : model.multiple_min,
+    low: ratios.length > 0 ? quantile(ratios, 0.25) : model.multiple_min,
+    high: ratios.length > 0 ? quantile(ratios, 0.75) : model.multiple_min,
+  });
+  const g = spread(allRatios);
   const global: Multiple = {
-    multiple: round4(clampMultiple(allRatios.length > 0 ? median(allRatios) : model.multiple_min)),
+    multiple: round4(clampMultiple(g.mid)),
     peer_count: allRatios.length,
     basis: 'global',
+    low_multiple: round4(clampMultiple(g.low)),
+    high_multiple: round4(clampMultiple(g.high)),
   };
   const cache = new Map<string | null, Multiple>();
   const forCategory = (category: string | null): Multiple => {
     const hit = cache.get(category);
     if (hit !== undefined) return hit;
-    const peers = category === null ? undefined : byCategory.get(category);
-    const result: Multiple =
-      peers !== undefined && peers.length >= model.min_peers
-        ? { multiple: round4(clampMultiple(median(peers.map((x) => x.ratio)))), peer_count: peers.length, basis: 'category' }
-        : { ...global };
+    const ratios = category === null ? undefined : ratiosByCategory.get(category);
+    let result: Multiple;
+    if (ratios === undefined || ratios.length === 0) {
+      result = { ...global };
+    } else if (ratios.length >= model.full_peers) {
+      const c = spread(ratios);
+      result = {
+        multiple: round4(clampMultiple(c.mid)),
+        peer_count: ratios.length,
+        basis: 'category',
+        low_multiple: round4(clampMultiple(c.low)),
+        high_multiple: round4(clampMultiple(c.high)),
+      };
+    } else {
+      const c = spread(ratios);
+      const n = ratios.length;
+      result = {
+        multiple: round4(clampMultiple(shrink(c.mid, g.mid, n, model.shrink_k))),
+        peer_count: n,
+        basis: 'shrunk',
+        low_multiple: round4(clampMultiple(shrink(c.low, g.low, n, model.shrink_k))),
+        high_multiple: round4(clampMultiple(shrink(c.high, g.high, n, model.shrink_k))),
+      };
+    }
     cache.set(category, result);
     return result;
   };
   return { forCategory, global, byCategory };
+}
+
+/** The maturity multiplier for an age in days: a step for each full era of operating history. */
+export function maturityFor(ageForModel: number): number {
+  for (const [days, mult] of MATURITY_STEPS) if (ageForModel >= days) return mult;
+  return 0.75;
+}
+
+/** How much evidence stands behind a multiple: the basis first, then the peer count. */
+export function confidenceFor(multiple: Multiple): Confidence {
+  if (multiple.basis === 'category' && multiple.peer_count >= 8) return 'high';
+  if (multiple.basis !== 'global' && multiple.peer_count >= 3) return 'medium';
+  return 'low';
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
@@ -291,8 +385,7 @@ export function impliedValue(
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const maturityMult = maturityFor(age ?? model.unknown_age_days);
   const base = protocol.tvl_usd * multiple.multiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
   return { implied, growthPct, growthMult, maturityMult, age };
@@ -317,8 +410,8 @@ export function isPreToken(p: SnapshotProtocol): boolean {
 
 /**
  * Whether a protocol is one the board may rank: pre-token, and not a wrapped, staked or bridged
- * product of one that trades. The same exclusions the snapshot's watchlist states, applied to every
- * row, above and below the floor alike.
+ * product of one that trades. The same exclusions the snapshot's watchlist states, applied to
+ * every row, above and below the floor alike.
  */
 export function isRankable(p: SnapshotProtocol): boolean {
   return (
@@ -340,14 +433,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   const index = bySlug(snapshot.protocols);
   const multiples = peerMultiples(snapshot, model);
   const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
-  // board's coverage is the gate's row and is never gambled on a missing record).
+  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but
+  // the board's coverage is the gate's row and is never gambled on a missing record).
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a replacement
-  // for a watchlist row: a chosen protocol stays chosen.
+  // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a
+  // replacement for a watchlist row: a chosen protocol stays chosen.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
@@ -433,8 +526,9 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived
+ * from the protocol's own record (category, chains, TVL, age), never from a hand-written list
+ * of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -494,6 +588,8 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 
 /** A board row's compact form for data.js, with the farm plan generated in the page. */
 export function radarRow(row: BoardRow, multiple: Multiple): RadarRow {
+  const atMultiple = (m: number): number =>
+    Math.max(1, Math.round(row.tvl_usd * m * row.model.growth_multiplier * row.model.maturity_multiplier));
   return {
     rank: row.rank,
     slug: row.slug,
@@ -511,6 +607,9 @@ export function radarRow(row: BoardRow, multiple: Multiple): RadarRow {
     peer_basis: multiple.basis,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    implied_low_usd: atMultiple(multiple.low_multiple),
+    implied_high_usd: atMultiple(multiple.high_multiple),
+    confidence: confidenceFor(multiple),
   };
 }
 
@@ -520,8 +619,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const multiples = peerMultiples(snapshot, model);
-  // The categories the board actually uses, with the multiple and basis each row saw, and the peers
-  // behind a category median (largest market caps first, capped) for the detail view's table.
+  // The categories the board actually uses, with the multiple and basis each row saw, and the
+  // peers behind a category or shrunk multiple (largest market caps first, capped) for the
+  // detail view's table.
   const usedCategories = [...new Set(board.map((r) => r.category ?? 'Other'))].sort();
   const multipleTable: MultipleInfo[] = usedCategories.map((category) => {
     const m = multiples.forCategory(category === 'Other' ? null : category);
@@ -529,7 +629,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   });
   const peers: Record<string, PeerInfo[]> = {};
   for (const info of multipleTable) {
-    if (info.basis !== 'category') continue;
+    if (info.basis === 'global') continue;
     const list = multiples.byCategory.get(info.category) ?? [];
     peers[info.category] = [...list].sort((a, b) => b.mcap_usd - a.mcap_usd).slice(0, PEERS_SHOWN);
   }
